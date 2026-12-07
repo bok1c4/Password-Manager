@@ -23,13 +23,15 @@ TEST_SRC  = $(wildcard tests/*.cpp)
 CORE_OBJ  = $(patsubst %.cpp,$(BUILD)/%.o,$(CORE_SRC))
 CLI_OBJ   = $(patsubst %.cpp,$(BUILD)/%.o,$(CLI_SRC))
 TEST_OBJ  = $(patsubst %.cpp,$(BUILD)/%.o,$(TEST_SRC))
+# CLI helpers that need no database or keyring, linked into the test runner.
+TESTED_CLI_OBJ = $(BUILD)/src/cli/terminal.o
 
 all: $(BUILD)/pwmgr $(BUILD)/pwmgr_tests
 
 $(BUILD)/pwmgr: $(CORE_OBJ) $(CLI_OBJ)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDLIBS)
 
-$(BUILD)/pwmgr_tests: $(CORE_OBJ) $(TEST_OBJ)
+$(BUILD)/pwmgr_tests: $(CORE_OBJ) $(TEST_OBJ) $(TESTED_CLI_OBJ)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/%.o: %.cpp

@@ -72,12 +72,26 @@ std::string copy_to_clipboard(const std::string& secret, int secs) {
 std::string redact_conn(const std::string& conn) {
   std::string out = conn;
 
-  // key=value form: password=VALUE (terminated by space/tab or & in query form).
+  // key=value form: password=VALUE (terminated by space/tab or & in query
+  // form), or password='VALUE' (libpq quoting: may hold spaces and \' escapes,
+  // so the mask must run to the closing quote, not the first space).
   std::size_t pos = out.find("password=");
   if (pos != std::string::npos) {
     std::size_t start = pos + std::string("password=").size();
-    std::size_t end = out.find_first_of(" \t&", start);
-    if (end == std::string::npos) end = out.size();
+    std::size_t end = out.size();
+    if (start < out.size() && out[start] == '\'') {
+      for (std::size_t i = start + 1; i < out.size(); ++i) {
+        if (out[i] == '\\') {
+          ++i;  // skip the escaped character
+        } else if (out[i] == '\'') {
+          end = i + 1;
+          break;
+        }
+      }
+    } else {
+      end = out.find_first_of(" \t&", start);
+      if (end == std::string::npos) end = out.size();
+    }
     out.replace(start, end - start, "****");
   }
 
