@@ -46,13 +46,15 @@ int main(int argc, char** argv) {
   }
 
   // 3) Additive, idempotent migration (adds enc_version; never destructive).
-  //    Migration v2 (devices/password_keys) is OPT-IN ONLY: `pwmgr migrate`
-  //    or PWMGR_MIGRATE_V2=1 — a routine launch never writes new schema.
+  //    Migrations v2 (devices/password_keys) and v3 (sharing scope) are
+  //    OPT-IN ONLY: `pwmgr migrate` or PWMGR_MIGRATE_V2=1 — a routine launch
+  //    never writes new schema.
   try {
     repo->apply_migrations();
     if (const char* v2 = std::getenv("PWMGR_MIGRATE_V2");
         v2 && std::string(v2) == "1") {
       repo->apply_migrations_v2(cli::make_founding_device(cfg));
+      repo->apply_migrations_v3();
     }
   } catch (const std::exception& e) {
     std::cerr << "[WARN] Could not apply migrations (continuing read-only): "

@@ -79,6 +79,18 @@ bool resolve_active_devices(AppContext& ctx, const std::string& csv,
   return true;
 }
 
+// A migrated database without passwords.all_devices (pre-v3) cannot tell an
+// entry shared with all devices from one shared with a subset, so enroll and
+// rewrap keep the pre-v3 behaviour there: every entry you can read.
+void warn_if_no_sharing_scope(AppContext& ctx) {
+  if (ctx.repo->has_device_tables() && !ctx.repo->has_sharing_scope()) {
+    std::cerr << "[WARN] this database does not record which entries are "
+                 "shared with a subset of devices, so every entry you can "
+                 "read is treated as shared with all devices. Run 'pwmgr "
+                 "migrate' to record it.\n";
+  }
+}
+
 void print_backup_warning() {
   std::cerr << "[WARN] This rewrites every passwords row (new key + v2 GCM). "
                "Take a fresh backup first: ./scripts/backup.sh\n";
@@ -130,7 +142,7 @@ void print_usage(std::ostream& out) {
          "\n"
          "  (no command)                       interactive menu\n"
          "  migrate                            apply schema migrations incl. "
-         "v2 (devices/password_keys)\n"
+         "v2 (devices/password_keys) and v3 (sharing scope)\n"
          "  status                             devices, entries, per-device "
          "decryptable coverage + readiness\n"
          "  entry add --note <s> [--devices a,b,c]\n"
@@ -152,8 +164,8 @@ void print_usage(std::ostream& out) {
          "  device revoke <name> [--rotate|--no-rotate]\n"
          "                                     revoke; rotation strongly "
          "recommended (default: prompt)\n"
-         "  rewrap                             resume/repair the wrap matrix "
-         "for all active devices\n"
+         "  rewrap                             give every active device the "
+         "entries shared with all devices it lacks\n"
          "  rotate [--yes]                     new key per entry, re-encrypt "
          "v2 GCM, re-wrap to all devices\n"
          "  help                               this text\n"
@@ -166,6 +178,7 @@ int cmd_migrate(AppContext& ctx) {
   try {
     ctx.repo->apply_migrations();
     ctx.repo->apply_migrations_v2(make_founding_device(*ctx.config));
+    ctx.repo->apply_migrations_v3();
   } catch (const std::exception& e) {
     std::cerr << "[ERROR] migrate failed: " << e.what() << "\n";
     return 1;
@@ -173,8 +186,13 @@ int cmd_migrate(AppContext& ctx) {
   try {
     const auto devices = ctx.repo->list_devices();
     const auto entries = ctx.repo->all_entry_ids();
-    std::cout << "Migration complete (schema v2).\n"
-              << "Devices registered: " << devices.size() << "\n";
+    std::size_t subset = 0;
+    for (const auto& n : ctx.repo->list_notes())
+      if (!n.all_devices) ++subset;
+    std::cout << "Migration complete (schema v3).\n"
+              << "Devices registered: " << devices.size() << "\n"
+              << "Entries shared with a subset of devices: " << subset << "/"
+              << entries.size() << "\n";
     if (auto f = ctx.repo->founding_device()) {
       std::cout << "Founding device '" << f->name << "' ("
                 << f->fingerprint << ") wraps "
@@ -281,9 +299,11 @@ int cmd_entry_revoke(AppContext& ctx, std::int64_t id,
               << " <device>').\n";
     return 2;
   }
+  warn_if_no_sharing_scope(ctx);
   try {
-    sharing::rotate_entry(*ctx.keys, ctx.config->recipient_fingerprint(), id,
-                          remaining);
+    // Records the entry as shared with a subset, then rotates it.
+    sharing::revoke_entry_from_device(
+        *ctx.keys, ctx.config->recipient_fingerprint(), id, remaining);
     std::cerr << "[OK] entry " << id << " rotated; '" << device
               << "' removed (its cached copy is now stale).\n";
     return 0;
@@ -404,11 +424,19 @@ int cmd_status(AppContext& ctx) {
               << " revoked):\n"
               << "  ID  NAME                  STATUS    CAN DECRYPT  "
                  "FINGERPRINT\n";
-    bool gap = false;  // an active device that cannot decrypt every entry
+    std::vector<std::int64_t> active_ids;
+    for (const auto& d : devices)
+      if (d.status == "active") active_ids.push_back(d.id);
+    // Only an entry shared with all devices should reach every active device;
+    // one shared with a subset is complete with its chosen devices.
+    const auto missing =
+        db::all_devices_entries_missing_wraps(notes, active_ids, ctx.repo->wrap_pairs());
+    std::size_t subset = 0;
+    for (const auto& n : notes)
+      if (!n.all_devices) ++subset;
     for (const auto& d : devices) {
       std::int64_t c = 0;
       if (auto it = counts.find(d.id); it != counts.end()) c = it->second;
-      if (d.status == "active" && c < total) gap = true;
       std::printf("  %-3lld %-21s %-9s %4lld/%-6lld %s\n",
                   static_cast<long long>(d.id), d.name.c_str(),
                   d.status.c_str(), static_cast<long long>(c),
@@ -416,17 +444,27 @@ int cmd_status(AppContext& ctx) {
     }
 
     std::cout << "\nEntries:   " << total << " total (" << v2 << " v2-GCM, "
-              << (total - v2) << " v1-CBC)\n\n";
+              << (total - v2) << " v1-CBC; " << subset
+              << " shared with a subset of devices)\n\n";
     if (total == 0)
       std::cout << "Coverage:  no entries yet.\n";
     else if (active == 0)
       std::cout << "Coverage:  no active devices.\n";
-    else if (gap)
-      std::cout << "Coverage:  some active devices are missing wraps — run "
-                   "'pwmgr rewrap'. [WARN]\n";
+    else if (!missing.empty())
+      std::cout << "Coverage:  " << missing.size()
+                << " entries shared with all devices are missing an active "
+                   "device — run 'pwmgr rewrap'. [WARN]\n";
+    else if (subset > 0)
+      std::cout << "Coverage:  every active device can decrypt every entry "
+                   "shared with all devices; "
+                << subset << " shared with a subset. [OK]\n";
     else
       std::cout << "Coverage:  every active device can decrypt every entry. "
                    "[OK]\n";
+    if (!ctx.repo->has_sharing_scope())
+      std::cout << "Scope:     not recorded in this database (every entry "
+                   "counts as shared with all devices) — run 'pwmgr "
+                   "migrate'.\n";
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "[ERROR] " << e.what() << "\n";
@@ -555,11 +593,14 @@ int cmd_device_add(AppContext& ctx, const std::string& name,
     return 1;
   }
 
+  warn_if_no_sharing_scope(ctx);
   try {
     auto st = sharing::rewrap_all_to_device(
         *ctx.keys, target, ctx.config->recipient_fingerprint(), progress_line);
     std::cerr << "[OK] re-wrap: " << st.wrapped << " wrapped, " << st.skipped
-              << " already present, " << st.total << " total\n";
+              << " already present, " << st.subset
+              << " shared with a subset (left alone), " << st.total
+              << " total\n";
   } catch (const std::exception& e) {
     std::cerr << "[ERROR] re-wrap failed (safe to resume with 'pwmgr "
                  "rewrap'): " << e.what() << "\n";
@@ -631,12 +672,14 @@ int cmd_rewrap(AppContext& ctx) {
       std::cerr << "[WARN] no active devices registered\n";
       return 0;
     }
+    warn_if_no_sharing_scope(ctx);
     sharing::ensure_device_keys_local(active);
     for (const auto& d : active) {
       auto st = sharing::rewrap_all_to_device(
           *ctx.keys, d, ctx.config->recipient_fingerprint(), progress_line);
       std::cerr << "[OK] " << d.name << ": " << st.wrapped << " wrapped, "
-                << st.skipped << " already present\n";
+                << st.skipped << " already present, " << st.subset
+                << " shared with a subset (left alone)\n";
     }
     return 0;
   } catch (const std::exception& e) {

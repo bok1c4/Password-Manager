@@ -25,10 +25,8 @@ TEST_CASE_GATED("repository CRUD round-trip (throwaway test DB only)") {
   REQUIRE(dbname != "pwmgr");
   REQUIRE(dbname.find("test") != std::string::npos);
 
-  Repository repo(cs);
-  REQUIRE(repo.test_connection());
-
-  // Fresh schema for the test. The device tables reference passwords, so
+  // Fresh schema for the test, BEFORE constructing Repository so its schema
+  // probes see this table (a device test may have left passwords.all_devices). The device tables reference passwords, so
   // they must go first or this drop fails after a device-test run.
   {
     pqxx::connection c(cs);
@@ -47,6 +45,8 @@ TEST_CASE_GATED("repository CRUD round-trip (throwaway test DB only)") {
     txn.commit();
   }
 
+  Repository repo(cs);
+  REQUIRE(repo.test_connection());
   repo.apply_migrations();
 
   std::int64_t id = repo.insert_entry("v2:abc", "ARMORED", "github", 2);

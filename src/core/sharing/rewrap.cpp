@@ -160,13 +160,18 @@ RewrapStats rewrap_all_to_device(KeyStore& store, const db::Device& target,
                                  const ProgressFn& progress) {
   RewrapStats st;
   const auto ids = store.all_entry_ids();
-  const auto done = store.entry_ids_wrapped_for(target.id);  // sorted
+  const auto done = store.entry_ids_wrapped_for(target.id);   // sorted
+  const auto for_all = store.all_devices_entry_ids();         // sorted
   st.total = ids.size();
   std::size_t i = 0;
   for (const auto id : ids) {
     ++i;
     if (std::binary_search(done.begin(), done.end(), id)) {
       ++st.skipped;
+      continue;
+    }
+    if (!std::binary_search(for_all.begin(), for_all.end(), id)) {
+      ++st.subset;  // shared with a subset: enrollment must not widen it
       continue;
     }
     grant_one(store, my_fingerprint, id, target);
@@ -180,6 +185,18 @@ void grant_entry_to_device(KeyStore& store, std::string_view my_fingerprint,
                            std::int64_t id, const db::Device& target) {
   ensure_device_keys_local({target});  // import + pin before we encrypt to it
   grant_one(store, my_fingerprint, id, target);
+}
+
+void revoke_entry_from_device(KeyStore& store, std::string_view my_fingerprint,
+                              std::int64_t id,
+                              std::vector<db::Device> remaining) {
+  if (remaining.empty()) {
+    throw std::runtime_error(
+        "revoke: refusing to leave entry " + std::to_string(id) +
+        " with no readers");
+  }
+  store.set_all_devices(id, false);
+  rotate_entry(store, my_fingerprint, id, std::move(remaining));
 }
 
 void rotate_entry(KeyStore& store, std::string_view my_fingerprint,
@@ -273,7 +290,7 @@ std::int64_t store_new_entry(KeyStore& store, std::string_view my_fingerprint,
   EncryptedForAll enc =
       encrypt_for_set(my_fingerprint, plaintext, store.active_devices());
   return store.insert_entry_with_keys(enc.blob, enc.legacy_wrap, note, 2,
-                                      enc.wraps);
+                                      enc.wraps, /*all_devices=*/true);
 }
 
 std::int64_t store_new_entry_for(KeyStore& store, std::string_view my_fingerprint,
@@ -283,7 +300,7 @@ std::int64_t store_new_entry_for(KeyStore& store, std::string_view my_fingerprin
   EncryptedForAll enc =
       encrypt_for_set(my_fingerprint, plaintext, recipients);
   return store.insert_entry_with_keys(enc.blob, enc.legacy_wrap, note, 2,
-                                      enc.wraps);
+                                      enc.wraps, /*all_devices=*/false);
 }
 
 void replace_entry_password(KeyStore& store, std::string_view my_fingerprint,

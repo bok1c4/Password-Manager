@@ -348,3 +348,89 @@ TEST_CASE("ensure_device_keys_local pins stored keys against fingerprints") {
   CHECK_THROWS(sharing::ensure_device_keys_local(
       {pwmgr::db::Device{4, "d", std::string(40, 'B'), "", "active", ""}}));
 }
+
+// ---- sharing scope (all devices vs a chosen subset) ----
+// Owner decision 2026-12-07: enroll and rewrap grant a device only the entries
+// shared with all devices; an entry shared with a subset keeps its readers.
+
+TEST_CASE("rewrap_all_to_device does not widen an entry shared with a subset") {
+  tf::EphemeralKeyring ring;
+  const std::string fprA = ring.gen_key("deviceA");
+  const std::string fprB = ring.gen_key("deviceB");
+  tf::InMemoryKeyStore store;
+  auto a = store.seed_device("deviceA", fprA, crypto::gpg_export_public_key(fprA));
+  auto b = store.seed_device("deviceB", fprB, crypto::gpg_export_public_key(fprB));
+
+  std::int64_t subset = sharing::store_new_entry_for(store, fprA, "a-only", "s",
+                                                     {store.devices[a]});
+  sharing::rewrap_all_to_device(store, store.devices[b], fprA);
+
+  auto m = store.device_ids_for_entry(subset);
+  REQUIRE(m.size() == static_cast<std::size_t>(1));
+  CHECK_EQ(m[0], a);
+  CHECK_EQ(store.wrap_count_for(b), static_cast<std::size_t>(0));
+}
+
+TEST_CASE("rewrap_all_to_device still completes an entry shared with all devices") {
+  tf::EphemeralKeyring ring;
+  const std::string fprA = ring.gen_key("deviceA");
+  const std::string fprB = ring.gen_key("deviceB");
+  const std::string fprC = ring.gen_key("deviceC");
+  tf::InMemoryKeyStore store;
+  auto a = store.seed_device("deviceA", fprA, crypto::gpg_export_public_key(fprA));
+  auto b = store.seed_device("deviceB", fprB, crypto::gpg_export_public_key(fprB));
+
+  std::int64_t all = sharing::store_new_entry(store, fprA, "for-all", "all");
+  std::int64_t subset = sharing::store_new_entry_for(
+      store, fprA, "a-and-b", "ab", {store.devices[a], store.devices[b]});
+  CHECK(store.entries[all].all_devices);
+  CHECK(!store.entries[subset].all_devices);  // same readers, different scope
+
+  auto c = store.seed_device("deviceC", fprC, crypto::gpg_export_public_key(fprC));
+  auto st = sharing::rewrap_all_to_device(store, store.devices[c], fprA);
+  CHECK_EQ(st.total, static_cast<std::size_t>(2));
+  CHECK_EQ(st.wrapped, static_cast<std::size_t>(1));
+  CHECK_EQ(st.subset, static_cast<std::size_t>(1));
+  CHECK_EQ(decrypt_via(store, all, fprC), std::string("for-all"));
+  CHECK_EQ(store.device_ids_for_entry(subset).size(), static_cast<std::size_t>(2));
+}
+
+TEST_CASE("entry grant keeps the sharing scope") {
+  tf::EphemeralKeyring ring;
+  const std::string fprA = ring.gen_key("deviceA");
+  const std::string fprB = ring.gen_key("deviceB");
+  tf::InMemoryKeyStore store;
+  auto a = store.seed_device("deviceA", fprA, crypto::gpg_export_public_key(fprA));
+  std::int64_t all = sharing::store_new_entry(store, fprA, "x", "all");
+  std::int64_t subset =
+      sharing::store_new_entry_for(store, fprA, "y", "sub", {store.devices[a]});
+  auto b = store.seed_device("deviceB", fprB, crypto::gpg_export_public_key(fprB));
+
+  sharing::grant_entry_to_device(store, fprA, all, store.devices[b]);
+  sharing::grant_entry_to_device(store, fprA, subset, store.devices[b]);
+  CHECK(store.entries[all].all_devices);       // all-devices stays all-devices
+  CHECK(!store.entries[subset].all_devices);   // a subset stays a subset
+  CHECK_EQ(decrypt_via(store, subset, fprB), std::string("y"));
+}
+
+TEST_CASE("entry revoke makes the entry a subset, so rewrap cannot re-grant it") {
+  tf::EphemeralKeyring ring;
+  const std::string fprA = ring.gen_key("deviceA");
+  const std::string fprB = ring.gen_key("deviceB");
+  tf::InMemoryKeyStore store;
+  auto a = store.seed_device("deviceA", fprA, crypto::gpg_export_public_key(fprA));
+  auto b = store.seed_device("deviceB", fprB, crypto::gpg_export_public_key(fprB));
+  std::int64_t id = sharing::store_new_entry(store, fprA, "s", "n");  // all
+  REQUIRE(store.entries[id].all_devices);
+
+  sharing::revoke_entry_from_device(store, fprA, id, {store.devices[a]});
+  CHECK(!store.entries[id].all_devices);
+  CHECK_EQ(store.wrap_count_for(b), static_cast<std::size_t>(0));
+
+  auto st = sharing::rewrap_all_to_device(store, store.devices[b], fprA);
+  CHECK_EQ(st.wrapped, static_cast<std::size_t>(0));
+  CHECK_EQ(st.subset, static_cast<std::size_t>(1));
+  CHECK_EQ(store.wrap_count_for(b), static_cast<std::size_t>(0));
+  // Removing the last reader is refused.
+  CHECK_THROWS(sharing::revoke_entry_from_device(store, fprA, id, {}));
+}

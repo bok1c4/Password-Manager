@@ -212,7 +212,8 @@ TEST_CASE_GATED("devices: three read shapes + wrap API + revoke") {
   std::int64_t id2 = repo.insert_entry_with_keys(
       "v2:blob2", "FOUNDING-WRAP-2", "two", 2,
       {WrappedKey{repo.founding_device()->id, "A-WRAP-2"},
-       WrappedKey{devB, "B-WRAP-2"}});
+       WrappedKey{devB, "B-WRAP-2"}},
+      /*all_devices=*/true);
   CHECK(id2 > 0);
   CHECK_EQ(*repo.wrapped_key_for(id2, kFprA), std::string("A-WRAP-2"));
   CHECK_EQ(*repo.wrapped_key_for(id2, kFprB), std::string("B-WRAP-2"));
@@ -291,4 +292,57 @@ TEST_CASE_GATED("devices: wrap_pairs feeds the CMS access matrix") {
   CHECK_EQ(count_by_device(repo.wrap_pairs()).count(devB),
            static_cast<std::size_t>(0));
   CHECK_EQ(repo.device_ids_for_entry(1).size(), static_cast<std::size_t>(1));
+}
+
+TEST_CASE_GATED("devices: migration v3 backfills the sharing scope once") {
+  std::string cs = guarded_conn();
+  reset_base_schema(cs);
+  seed_legacy_row(cs, "b1", "W1", "both");
+  seed_legacy_row(cs, "b2", "W2", "a-only");
+  seed_legacy_row(cs, "b3", "W3", "a-and-revoked-c");
+  Repository repo(cs);
+  repo.apply_migrations();
+  repo.apply_migrations_v2({"deviceA", kFprA, "PK-A"});  // A holds 1, 2, 3
+  CHECK(!repo.has_sharing_scope());
+  // Pre-v3: every entry reads as shared with all devices (old behaviour).
+  CHECK_EQ(repo.all_devices_entry_ids().size(), static_cast<std::size_t>(3));
+  CHECK(repo.get_entry(2)->all_devices);
+
+  std::int64_t devB = repo.add_device({0, "deviceB", kFprB, "PK-B", "", ""});
+  repo.insert_wrapped_key(1, devB, "B-W1");  // B reads entry 1 only
+  const std::string kFprC = "CCCCDDDDEEEEFFFF000011112222333344445555";
+  std::int64_t devC = repo.add_device({0, "deviceC", kFprC, "PK-C", "", ""});
+  repo.insert_wrapped_key(3, devB, "B-W3");
+  repo.insert_wrapped_key(3, devC, "C-W3");
+  REQUIRE(repo.revoke_device("deviceC"));  // revoked: ignored by the rule
+  (void)devC;
+
+  repo.apply_migrations_v3();
+  CHECK(repo.has_sharing_scope());
+  // Entry 1: every active device (A, B) reads it -> all devices.
+  // Entry 2: B cannot -> subset. Entry 3: A and B read it -> all devices.
+  auto all = repo.all_devices_entry_ids();
+  REQUIRE(all.size() == static_cast<std::size_t>(2));
+  CHECK_EQ(all[0], static_cast<std::int64_t>(1));
+  CHECK_EQ(all[1], static_cast<std::int64_t>(3));
+  CHECK(!repo.get_entry(2)->all_devices);
+  auto notes = repo.list_notes();
+  REQUIRE(notes.size() == static_cast<std::size_t>(3));
+  CHECK(notes[0].all_devices);
+  CHECK(!notes[1].all_devices);
+
+  // Applied once: a new device without wraps must not turn entries 1 and 3
+  // into subsets (that is an interrupted enrollment, which rewrap completes).
+  const std::string kFprD = "DDDDEEEEFFFF0000111122223333444455556666";
+  repo.add_device({0, "deviceD", kFprD, "PK-D", "", ""});
+  repo.apply_migrations_v3();
+  CHECK_EQ(repo.all_devices_entry_ids().size(), static_cast<std::size_t>(2));
+
+  // Writes and set_all_devices record the scope.
+  std::int64_t id4 = repo.insert_entry_with_keys(
+      "v2:b4", "W4", "subset", 2, {WrappedKey{1, "A-W4"}}, false);
+  CHECK(!repo.get_entry(id4)->all_devices);
+  repo.set_all_devices(id4, true);
+  CHECK(repo.get_entry(id4)->all_devices);
+  (void)devB;
 }

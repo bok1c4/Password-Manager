@@ -306,14 +306,20 @@ void DevicesScreen::render() {
         std::cout << "  (no devices registered)\n";
       } else {
         // Per-device decryptable coverage = rows of password_keys for it.
-        const std::int64_t total =
-            static_cast<std::int64_t>(c_->repo->all_entry_ids().size());
-        const auto counts = db::count_by_device(c_->repo->wrap_pairs());
-        bool gap = false;
+        const auto notes = c_->repo->list_notes();
+        const std::int64_t total = static_cast<std::int64_t>(notes.size());
+        const auto pairs = c_->repo->wrap_pairs();
+        const auto counts = db::count_by_device(pairs);
+        std::vector<std::int64_t> active_ids;
+        for (const auto& d : devices)
+          if (d.status == "active") active_ids.push_back(d.id);
+        // Only entries shared with all devices should reach every device.
+        const bool gap =
+            !db::all_devices_entries_missing_wraps(notes, active_ids, pairs)
+                 .empty();
         for (const auto& d : devices) {
           std::int64_t c = 0;
           if (auto it = counts.find(d.id); it != counts.end()) c = it->second;
-          if (d.status == "active" && c < total) gap = true;
           std::cout << "  #" << d.id << "  " << d.name << "  [" << d.status
                     << "]  decrypts " << c << "/" << total << "\n      "
                     << d.fingerprint << "\n";
@@ -321,11 +327,11 @@ void DevicesScreen::render() {
         if (total > 0) {
           std::cout << "+--------------------------------------------+\n";
           if (gap)
-            std::cout << "  [WARN] an active device is missing wraps — press "
-                         "[w] to rewrap\n";
+            std::cout << "  [WARN] an entry shared with all devices is missing "
+                         "an active device — press [w] to rewrap\n";
           else
-            std::cout << "  [OK] every active device can decrypt all " << total
-                      << " entries\n";
+            std::cout << "  [OK] every active device can decrypt every entry "
+                         "shared with all devices\n";
         }
       }
     }
