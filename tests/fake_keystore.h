@@ -60,6 +60,20 @@ class InMemoryKeyStore final : public pwmgr::sharing::KeyStore {
     return out;
   }
 
+  // Sharing scope lives in Entry::all_devices (default true, as after the
+  // v3 migration's column default).
+  std::vector<std::int64_t> all_devices_entry_ids() override {
+    std::vector<std::int64_t> out;
+    for (const auto& [id, e] : entries)
+      if (e.all_devices) out.push_back(id);
+    return out;
+  }
+
+  void set_all_devices(std::int64_t id, bool all_devices) override {
+    auto it = entries.find(id);
+    if (it != entries.end()) it->second.all_devices = all_devices;
+  }
+
   std::vector<std::int64_t> entry_ids_wrapped_for(std::int64_t device_id) override {
     std::vector<std::int64_t> out;
     for (const auto& [k, v] : wraps)
@@ -111,9 +125,9 @@ class InMemoryKeyStore final : public pwmgr::sharing::KeyStore {
   std::int64_t insert_entry_with_keys(
       std::string_view blob, std::string_view founding_wrap_armored,
       std::string_view note, int enc_version,
-      const std::vector<WrappedKey>& wraps_in) override {
+      const std::vector<WrappedKey>& wraps_in, bool all_devices) override {
     Entry e{next_entry_id++, std::string(blob), std::string(note),
-            std::string(founding_wrap_armored), enc_version};
+            std::string(founding_wrap_armored), enc_version, all_devices};
     entries[e.id] = e;
     for (const auto& w : wraps_in)
       wraps[{e.id, w.device_id}] = w.armored;
