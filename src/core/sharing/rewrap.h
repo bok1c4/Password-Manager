@@ -106,6 +106,9 @@ struct RewrapStats {
   std::size_t total = 0, wrapped = 0, skipped = 0;
   // Entries shared with a subset of devices: never granted by enrollment.
   std::size_t subset = 0;
+  // Entries my key could not decrypt (no wrap for me, or a key I lack):
+  // skipped, not granted; the run carries on. Ascending ids.
+  std::vector<std::int64_t> unreadable;
 };
 struct RotateStats {
   std::size_t total = 0, rotated = 0, upgraded_v1 = 0;
@@ -123,7 +126,9 @@ void ensure_device_keys_local(const std::vector<db::Device>& devices);
 // devices (counted in `subset`; owner decision 2026-12-07) — only `entry
 // grant` adds a device to one. Plaintext passwords are never touched — only
 // 32-byte keys, cleansed on every path. Resumable: existing (entry, target)
-// pairs skip without any GPG call.
+// pairs skip without any GPG call. An entry my key cannot decrypt is skipped
+// and listed in `unreadable` instead of aborting the run: another device that
+// can read it finishes it with `pwmgr rewrap`.
 RewrapStats rewrap_all_to_device(KeyStore& store, const db::Device& target,
                                  std::string_view my_fingerprint,
                                  const ProgressFn& progress = {});

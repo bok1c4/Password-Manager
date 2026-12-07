@@ -91,6 +91,14 @@ void warn_if_no_sharing_scope(AppContext& ctx) {
   }
 }
 
+// One line per entry rewrap_all_to_device could not decrypt.
+void report_unreadable(const sharing::RewrapStats& st) {
+  for (std::int64_t id : st.unreadable)
+    std::cerr << "[WARN] entry " << id
+              << " skipped: this device cannot decrypt it. Run 'pwmgr "
+                 "rewrap' on a device that can.\n";
+}
+
 void print_backup_warning() {
   std::cerr << "[WARN] This rewrites every passwords row (new key + v2 GCM). "
                "Take a fresh backup first: ./scripts/backup.sh\n";
@@ -554,6 +562,8 @@ int cmd_device_add(AppContext& ctx, const std::string& name,
     return 3;
   }
 
+  bool incomplete = false;  // some entries could not be decrypted here
+
   // Idempotency dispatch on the existing registry.
   db::Device target;
   bool already_enrolled = false;
@@ -599,8 +609,11 @@ int cmd_device_add(AppContext& ctx, const std::string& name,
         *ctx.keys, target, ctx.config->recipient_fingerprint(), progress_line);
     std::cerr << "[OK] re-wrap: " << st.wrapped << " wrapped, " << st.skipped
               << " already present, " << st.subset
-              << " shared with a subset (left alone), " << st.total
-              << " total\n";
+              << " shared with a subset (left alone), "
+              << st.unreadable.size() << " skipped (cannot decrypt), "
+              << st.total << " total\n";
+    report_unreadable(st);
+    incomplete = !st.unreadable.empty();
   } catch (const std::exception& e) {
     std::cerr << "[ERROR] re-wrap failed (safe to resume with 'pwmgr "
                  "rewrap'): " << e.what() << "\n";
@@ -613,7 +626,7 @@ int cmd_device_add(AppContext& ctx, const std::string& name,
                "scripts/onion-auth-keygen.sh " << name << "\n"
                "       - hand over: onion address, ca.crt (LAN), socat unit "
                "template\n";
-  return 0;
+  return incomplete ? 1 : 0;
 }
 
 int cmd_device_revoke(AppContext& ctx, const std::string& name,
@@ -674,14 +687,18 @@ int cmd_rewrap(AppContext& ctx) {
     }
     warn_if_no_sharing_scope(ctx);
     sharing::ensure_device_keys_local(active);
+    bool incomplete = false;
     for (const auto& d : active) {
       auto st = sharing::rewrap_all_to_device(
           *ctx.keys, d, ctx.config->recipient_fingerprint(), progress_line);
       std::cerr << "[OK] " << d.name << ": " << st.wrapped << " wrapped, "
                 << st.skipped << " already present, " << st.subset
-                << " shared with a subset (left alone)\n";
+                << " shared with a subset (left alone), "
+                << st.unreadable.size() << " skipped (cannot decrypt)\n";
+      report_unreadable(st);
+      if (!st.unreadable.empty()) incomplete = true;
     }
-    return 0;
+    return incomplete ? 1 : 0;
   } catch (const std::exception& e) {
     std::cerr << "[ERROR] rewrap failed (safe to re-run): " << e.what()
               << "\n";

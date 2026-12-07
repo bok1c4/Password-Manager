@@ -52,11 +52,18 @@ std::vector<db::WrappedKey> wrap_to_set(const std::string& raw_key,
 
 // Per-(entry, device) grant primitive: unwrap K with MY key, wrap it to
 // `target`, insert the row. Shared by enroll (all entries) and `entry grant`
-// (one entry). Cleanses the raw key on every path.
-void grant_one(KeyStore& store, std::string_view my_fingerprint,
+// (one entry). Cleanses the raw key on every path. Returns false, having
+// changed nothing, when my key cannot decrypt the entry's wrap; every other
+// failure throws.
+bool grant_one(KeyStore& store, std::string_view my_fingerprint,
                std::int64_t id, const db::Device& target) {
   const std::string wrap = store.wrapped_key_for(id, my_fingerprint);
-  std::string k = crypto::gpg_decrypt(wrap);
+  std::string k;
+  try {
+    k = crypto::gpg_decrypt(wrap);
+  } catch (const std::exception&) {
+    return false;
+  }
   if (k.size() != 32) {
     OPENSSL_cleanse(k.data(), k.size());
     throw std::runtime_error("entry " + std::to_string(id) +
@@ -71,6 +78,7 @@ void grant_one(KeyStore& store, std::string_view my_fingerprint,
   }
   OPENSSL_cleanse(k.data(), k.size());
   store.insert_wrapped_key(id, target.id, rewrapped);
+  return true;
 }
 
 // Rotate ONE entry to EXACTLY `recipients` (already sorted by id): decrypt with
@@ -174,7 +182,13 @@ RewrapStats rewrap_all_to_device(KeyStore& store, const db::Device& target,
       ++st.subset;  // shared with a subset: enrollment must not widen it
       continue;
     }
-    grant_one(store, my_fingerprint, id, target);
+    if (!grant_one(store, my_fingerprint, id, target)) {
+      st.unreadable.push_back(id);
+      if (progress)
+        progress(i, st.total,
+                 "entry " + std::to_string(id) + ": skipped, cannot decrypt");
+      continue;
+    }
     ++st.wrapped;
     if (progress) progress(i, st.total, "entry " + std::to_string(id));
   }
@@ -184,7 +198,10 @@ RewrapStats rewrap_all_to_device(KeyStore& store, const db::Device& target,
 void grant_entry_to_device(KeyStore& store, std::string_view my_fingerprint,
                            std::int64_t id, const db::Device& target) {
   ensure_device_keys_local({target});  // import + pin before we encrypt to it
-  grant_one(store, my_fingerprint, id, target);
+  if (!grant_one(store, my_fingerprint, id, target)) {
+    throw std::runtime_error("entry " + std::to_string(id) +
+                             ": this device cannot decrypt it");
+  }
 }
 
 void revoke_entry_from_device(KeyStore& store, std::string_view my_fingerprint,

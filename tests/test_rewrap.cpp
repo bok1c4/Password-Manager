@@ -434,3 +434,36 @@ TEST_CASE("entry revoke makes the entry a subset, so rewrap cannot re-grant it")
   // Removing the last reader is refused.
   CHECK_THROWS(sharing::revoke_entry_from_device(store, fprA, id, {}));
 }
+
+TEST_CASE("rewrap_all_to_device skips an entry the operator cannot decrypt") {
+  tf::EphemeralKeyring ring;
+  const std::string fprA = ring.gen_key("deviceA");
+  const std::string fprC = ring.gen_key("deviceC");
+  tf::InMemoryKeyStore store;
+  store.seed_device("deviceA", fprA, crypto::gpg_export_public_key(fprA));
+
+  // Entry 1: A holds no wrap and the legacy aes_key is not a GPG message, so
+  // A cannot recover its key (as for an entry whose enrollment to A never ran).
+  {
+    pwmgr::db::Entry e;
+    e.id = store.next_entry_id++;
+    e.password_blob = "v2:AAAA";
+    e.note = "unreadable";
+    e.aes_key_armored = "not a gpg message";
+    e.enc_version = 2;
+    store.entries[e.id] = e;
+  }
+  std::int64_t readable = sharing::store_new_entry(store, fprA, "pt", "ok");
+  auto c = store.seed_device("deviceC", fprC, crypto::gpg_export_public_key(fprC));
+
+  // Must not stop at entry 1: entry 2 still reaches C, entry 1 is reported.
+  auto st = sharing::rewrap_all_to_device(store, store.devices[c], fprA);
+  CHECK_EQ(store.wrap_count_for(c), static_cast<std::size_t>(1));
+  CHECK_EQ(decrypt_via(store, readable, fprC), std::string("pt"));
+  CHECK_EQ(st.wrapped, static_cast<std::size_t>(1));
+  REQUIRE(st.unreadable.size() == static_cast<std::size_t>(1));
+  CHECK_EQ(st.unreadable[0], static_cast<std::int64_t>(1));
+
+  // A single-entry grant of an unreadable entry still fails loudly.
+  CHECK_THROWS(sharing::grant_entry_to_device(store, fprA, 1, store.devices[c]));
+}
