@@ -1,0 +1,47 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # libpqxx 8 needs C++20 and is not packaged on Ubuntu yet; Arch ships it,
+    # which is also what the Dockerfile builds on.
+    container: archlinux:latest
+    steps:
+      - name: Install build and test dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            gcc make cmake pkgconf git python \
+            libpqxx postgresql-libs openssl gpgme gnupg
+          # The script tests check that an unwritable torrc is refused,
+          # which root can always write, so the tests run as a normal user.
+          useradd -m builder
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Hand the checkout to the build user
+        run: chown -R builder "$GITHUB_WORKSPACE"
+
+      - name: Build (make)
+        run: runuser -u builder -- make -j"$(nproc)"
+
+      - name: Unit tests (no database, no real keys)
+        run: runuser -u builder -- make test
+
+      - name: Script tests (sandboxed, no system contact)
+        run: runuser -u builder -- make test-scripts
+
+      - name: Unit tests under ASan and UBSan (CMake debug preset)
+        run: |
+          runuser -u builder -- cmake --preset debug
+          runuser -u builder -- cmake --build build/debug -j"$(nproc)"
+          runuser -u builder -- ctest --test-dir build/debug --output-on-failure
