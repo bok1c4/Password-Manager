@@ -29,3 +29,4 @@ NOTES.local.md
 *.sql
 # ...but keep the tracked schema bootstrap
 !scripts/schema.sql
+compile_commands.json
