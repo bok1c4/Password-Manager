@@ -50,9 +50,11 @@ endif()
 file(GLOB TEST_SRC CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/tests/*.cpp")
 if(TEST_SRC AND TARGET pwmgr_core)
   enable_testing()
-  add_executable(pwmgr_tests ${TEST_SRC})
+  # src/cli/terminal.cpp needs no database or keyring, so its helpers are tested too.
+  add_executable(pwmgr_tests ${TEST_SRC} "${CMAKE_SOURCE_DIR}/src/cli/terminal.cpp")
   target_include_directories(pwmgr_tests PRIVATE
-    "${CMAKE_SOURCE_DIR}/tests" "${CMAKE_SOURCE_DIR}/src/core")
+    "${CMAKE_SOURCE_DIR}/tests" "${CMAKE_SOURCE_DIR}/src/core"
+    "${CMAKE_SOURCE_DIR}/src/cli")
   target_compile_options(pwmgr_tests PRIVATE ${PWMGR_WARNINGS})
   target_link_libraries(pwmgr_tests PRIVATE pwmgr_core pwmgr_vendor)
   add_test(NAME unit COMMAND pwmgr_tests --no-gated)
