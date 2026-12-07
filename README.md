@@ -56,7 +56,7 @@ flowchart LR
 - **`config::ConfigManager`** (`src/core/config/`) reads `config.json` from `PWMGR_CONFIG`, else `$XDG_CONFIG_HOME/pwmgr/config.json`, else `~/.config/pwmgr/config.json`. It holds the connection string, an optional device name and the GPG key references; the first public key with a fingerprint is this device's recipient. `effective_db_connection` adds `PWMGR_DB_PASSWORD` when the key=value connection string has no password.
 - **`db::Repository`** (`src/core/db/`) owns one libpqxx connection. Every query that takes a value is parameterised, and each method runs its own transaction. At start it checks whether the `enc_version` column and the device tables exist, and each method works on a database without them (the contract is written out in `repository.h`).
 - **`crypto`** (`src/core/crypto/`): `aes.cpp` has AES-256-GCM encrypt and decrypt and the legacy AES-256-CBC decrypt (OpenSSL EVP); `envelope.cpp` tells the two blob formats apart; `gpg.cpp` wraps gpgme for encrypt, decrypt, key inspection, import and export; `Encryptor` combines them to decrypt one entry; `SecureBytes` wipes key bytes when it goes out of scope.
-- **`sharing`** (`src/core/sharing/rewrap.cpp`) holds the multi-device engines: write an entry for a set of devices, grant one entry to one device, enroll a device into every entry, rotate one entry or all of them. They work through a `KeyStore` interface. `RepositoryKeyStore` forwards to `db::Repository`; the tests use an in-memory one (`tests/fake_keystore.h`).
+- **`sharing`** (`src/core/sharing/rewrap.cpp`) holds the multi-device engines: write an entry for all devices or for a chosen set, grant one entry to one device, enroll a device into every entry shared with all devices, rotate one entry or all of them. They work through a `KeyStore` interface. `RepositoryKeyStore` forwards to `db::Repository`; the tests use an in-memory one (`tests/fake_keystore.h`).
 - **`cli`**: `commands.cpp` implements the subcommands, and the menu screens in `screens.cpp` call the same functions for device management. `terminal.cpp` has the prompts, the password generator (20 characters in the menu, rejection sampling over `RAND_bytes` to avoid modulo bias), connection-string redaction and clipboard copy through `wl-copy`, `xclip` or `xsel`.
 
 ### Data model
@@ -65,10 +65,10 @@ flowchart LR
 
 | Table | What it holds |
 |---|---|
-| `passwords` | `password` (the encrypted blob), `aes_key` (the AES key encrypted with GPG to one recipient, kept for older databases), `note` (the label, in plain text), `created_at`, `enc_version` (1 or 2) |
+| `passwords` | `password` (the encrypted blob), `aes_key` (the AES key encrypted with GPG to one recipient, kept for older databases), `note` (the label, in plain text), `created_at`, `enc_version` (1 or 2), `all_devices` (the sharing scope: true if shared with all devices, false if with a chosen subset) |
 | `devices` | One row per device: `name`, 40-character `fingerprint`, armored `public_key`, `status` (`active` or `revoked`), `enrolled_at`, `revoked_at` |
 | `password_keys` | The access matrix: one GPG-encrypted copy of an entry's AES key per (entry, device) pair. Deleting an entry deletes its rows |
-| `schema_migrations` | Applied migration versions (1 and 2) |
+| `schema_migrations` | Applied migration versions (1, 2 and 3) |
 | `user_public_keys` | Created by the schema; the current program does not read or write it |
 
 Two blob formats live in `passwords.password`:
@@ -116,12 +116,14 @@ With no registered devices (a database before `pwmgr migrate`), the key is encry
 
 ### Devices
 
-- `pwmgr migrate` creates `devices` and `password_keys` if missing, registers this machine as the first ("founding") device only when the table is empty, and copies every existing `passwords.aes_key` into `password_keys` for it. It runs only when asked (or with `PWMGR_MIGRATE_V2=1`), never on a normal start.
-- `pwmgr device add <name> <pubkey.asc> --fpr <40 hex>` reads the key file, inspects it without importing it, and refuses it if it holds secret-key material or its fingerprint differs from the one given (exit code 3). It then registers the device and encrypts every entry's key to it (`rewrap_all_to_device`), one entry at a time; a second run skips entries already done.
+- `pwmgr migrate` creates `devices` and `password_keys` if missing, registers this machine as the first ("founding") device only when the table is empty, and copies every existing `passwords.aes_key` into `password_keys` for it. It then adds `passwords.all_devices` and fills it in once: an entry that some active device holds no `password_keys` row for becomes "shared with a subset", every other entry "shared with all devices". It runs only when asked (or with `PWMGR_MIGRATE_V2=1`), never on a normal start.
+- `pwmgr entry add` records the entry as shared with all devices; `entry add --devices a,b` records it as shared with that subset.
+- `pwmgr device add <name> <pubkey.asc> --fpr <40 hex>` reads the key file, inspects it without importing it, and refuses it if it holds secret-key material or its fingerprint differs from the one given (exit code 3). It then registers the device and encrypts to it the key of every entry shared with all devices (`rewrap_all_to_device`), one entry at a time; entries shared with a subset are left to their chosen devices, and a second run skips entries already done. An entry this device cannot decrypt is skipped with a warning naming it, the rest are finished, and the command exits 1. `pwmgr rewrap` does the same for every active device, which completes an enrollment that stopped halfway.
 - `pwmgr device revoke <name>` marks the device revoked and deletes its `password_keys` rows in one transaction, then rotates (`--rotate`), skips rotation (`--no-rotate`), or asks.
 - `pwmgr rotate` gives every entry a new AES key, re-encrypts it as v2 (so v1 rows are upgraded), and encrypts the new key to the entry's current active readers, one transaction per entry. A device that kept an old key can no longer use it.
-- `pwmgr entry grant <id> <device>` adds one device to one entry. `pwmgr entry revoke <id> <device>` removes it and rotates that entry; it refuses to remove the last reader.
-- `pwmgr status` and `pwmgr entry list` show how many entries each device can decrypt and which devices can read each entry.
+- `pwmgr entry grant <id> <device>` adds one device to one entry and keeps its scope. `pwmgr entry revoke <id> <device>` records the entry as shared with a subset, so enrollment never gives it back, then removes the device and rotates that entry; it refuses to remove the last reader.
+- `pwmgr status` and `pwmgr entry list` show how many entries each device can decrypt and which devices can read each entry. `status` recommends `rewrap` only when an entry shared with all devices is missing an active device.
+- On a database where `pwmgr migrate` has not added `all_devices` yet, every entry counts as shared with all devices, and `device add`, `rewrap` and `entry revoke` print a hint to run it.
 
 ## Design decisions
 
@@ -136,6 +138,7 @@ Each point says why, as the code and its comments show it. Points marked *(infer
 - **No hidden reader.** The `aes_key` column is encrypted to the lowest-id device in the entry's own set, not always to the founding device, so a device left out of an entry cannot read it through that column (commit a84f584, and a test).
 - **Fingerprints are checked, not trusted.** `device add` needs the fingerprint given separately ("verify it OUT-OF-BAND"), inspects the key before anything is imported, and refuses secret-key material. Before every encryption to a set of devices, `ensure_device_keys_local` imports each stored key again and compares it with the stored fingerprint, so a swapped key in the database is refused.
 - **Revocation ends in rotation.** Deleting a device's rows does not take back keys it already decrypted, so revoke offers a rotation, warns "Revocation INCOMPLETE" without one, and prints what to do outside the database (its onion access key and the shared database password).
+- **Each entry records whether it is shared with all devices.** Without it, enrolling a device could not tell an entry it should receive from one that was deliberately shared with fewer devices, and `rewrap` gave left-out devices access again. The owner chose the column and the backfill rule on 2026-12-07; the backfill runs once, because running it again would mark an interrupted enrollment as a deliberate exclusion.
 - **Rotation keeps each entry's readers.** `rotate_all` encrypts each new key to the entry's current active readers, not to every device, so a rotation never widens access. One transaction per entry keeps every entry consistent if it stops halfway.
 - **Secrets are wiped after use.** Key bytes live in `SecureBytes`, which calls `OPENSSL_cleanse`; decrypted passwords are wiped after printing; Show uses the alternate screen so the password does not stay in the scrollback; the clipboard tool gets the password on stdin, never in its arguments.
 - **A scriptable surface with fixed exit codes.** 0 success, 1 failure, 2 usage error or missing consent, 3 fingerprint mismatch. stdout carries only the result (an id, a password, a table), and every message goes to stderr. Destructive commands need `--yes`, `--rotate` or `--no-rotate` when stdin is not a terminal. `scripts/test-two-devices.sh` drives this surface.
@@ -224,8 +227,8 @@ Everything in this section is a proposal: none of it is built. The program serve
 
 ### Known limits
 
-- `pwmgr rewrap` and `pwmgr device add` encrypt every entry the operator can read to the target device, including entries that were deliberately shared with a subset. Running `rewrap` after `entry revoke`, or after creating an entry with `--devices`, gives the left-out devices access again. `status` and the Devices screen report such entries as "missing wraps" and suggest `rewrap`. Rotation keeps each entry's readers, but these two commands do not.
-- `rewrap` and `device add` also stop at the first entry the operator cannot decrypt (one shared with a subset that excludes this device), so they cannot complete on such a vault.
+- The migration's backfill judges existing entries by who can read them: an entry deliberately shared with a subset that happened to include every active device counts as shared with all devices, and a later `device add` gives it to the new device.
+- An entry shared with all devices that the enrolling device cannot decrypt is skipped; another device that can read it has to run `pwmgr rewrap`.
 - Revoking a device does not take back keys it already decrypted; only a rotation makes them useless.
 - There is no server program and no web or mobile client: every device runs the CLI against the shared Postgres database.
 - `docker compose up -d db` publishes Postgres on port 5432 of every host interface with the placeholder password from `docker-compose.yml`; it is meant for a local machine.
@@ -233,7 +236,7 @@ Everything in this section is a proposal: none of it is built. The program serve
 
 ### Next steps
 
-- Record why an entry has a smaller set of readers, so `rewrap` can complete interrupted enrollments without undoing deliberate exclusions, and skip entries the operator cannot read instead of stopping.
+- Let `entry list` show each entry's scope, and add a command to change it.
 - Run the gated database tests in CI against a Postgres service container.
 - Per-device database roles and encrypted notes, as in the table above.
 
