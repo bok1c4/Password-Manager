@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include <fstream>
+#include <string_view>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -123,6 +124,23 @@ void ConfigManager::save(const AppConfig& c) const {
   fs::rename(tmp, path_);  // atomic replace
 }
 
+namespace {
+// libpq key=value syntax: a value with whitespace, a quote or a backslash must
+// be single-quoted, with ' and \ escaped by a backslash. Left bare, a space
+// ends the value and the rest is read as further keywords.
+std::string conninfo_value(std::string_view v) {
+  if (v.find_first_of(" \t\n\r\f\v'\\") == std::string_view::npos)
+    return std::string(v);
+  std::string out = "'";
+  for (char ch : v) {
+    if (ch == '\'' || ch == '\\') out.push_back('\\');
+    out.push_back(ch);
+  }
+  out.push_back('\'');
+  return out;
+}
+}  // namespace
+
 std::string effective_db_connection(const AppConfig& c) {
   const std::string& s = c.db_connection;
   // URI form: never append a space-separated keyword (invalid for URIs). Let
@@ -132,7 +150,7 @@ std::string effective_db_connection(const AppConfig& c) {
   // key=value form: only append if no password is already present.
   if (s.find("password=") != std::string::npos) return s;
   if (const char* pw = std::getenv("PWMGR_DB_PASSWORD"); pw && *pw)
-    return s + " password=" + pw;
+    return s + " password=" + conninfo_value(pw);
   return s;
 }
 

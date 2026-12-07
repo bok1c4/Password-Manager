@@ -4,6 +4,8 @@
 
 #include <unistd.h>
 
+#include <libpq-fe.h>
+
 #include "config/config.h"
 #include "test_framework.h"
 
@@ -115,5 +117,44 @@ TEST_CASE("effective_db_connection never appends a keyword to a postgres:// URI"
   uri.db_connection = "postgres://pwmgr@localhost:5432/pwmgr";
   // Must be returned unchanged (libpq reads the password from PGPASSWORD/.pgpass).
   CHECK_EQ(effective_db_connection(uri), uri.db_connection);
+  unsetenv("PWMGR_DB_PASSWORD");
+}
+
+namespace {
+// What libpq itself reads for `keyword` from a key=value connection string.
+std::string libpq_value(const std::string& conn, const std::string& keyword) {
+  char* err = nullptr;
+  PQconninfoOption* opts = PQconninfoParse(conn.c_str(), &err);
+  if (!opts) {
+    std::string msg = err ? err : "unknown error";
+    PQfreemem(err);
+    return "<parse error: " + msg + ">";
+  }
+  std::string out = "<unset>";
+  for (PQconninfoOption* o = opts; o->keyword; ++o)
+    if (keyword == o->keyword && o->val) out = o->val;
+  PQconninfoFree(opts);
+  return out;
+}
+}  // namespace
+
+TEST_CASE("effective_db_connection quotes a PWMGR_DB_PASSWORD with spaces, quotes, backslashes") {
+  const std::string pw = "a b'c\\d";
+  setenv("PWMGR_DB_PASSWORD", pw.c_str(), 1);
+  AppConfig c;
+  c.db_connection = "host=localhost dbname=pwmgr user=pwmgr";
+  const std::string conn = effective_db_connection(c);
+  CHECK_EQ(libpq_value(conn, "password"), pw);
+  CHECK_EQ(libpq_value(conn, "dbname"), std::string("pwmgr"));
+  unsetenv("PWMGR_DB_PASSWORD");
+}
+
+TEST_CASE("effective_db_connection: a password cannot inject connection keywords") {
+  setenv("PWMGR_DB_PASSWORD", "x sslmode=disable", 1);
+  AppConfig c;
+  c.db_connection = "host=localhost dbname=pwmgr user=pwmgr sslmode=verify-full";
+  const std::string conn = effective_db_connection(c);
+  CHECK_EQ(libpq_value(conn, "password"), std::string("x sslmode=disable"));
+  CHECK_EQ(libpq_value(conn, "sslmode"), std::string("verify-full"));
   unsetenv("PWMGR_DB_PASSWORD");
 }
