@@ -1,4 +1,8 @@
-# Password Manager
+# Password-Manager
+
+Terminal password manager: an AES-256 key per entry, sealed with GnuPG to each device allowed to read it. C++20, PostgreSQL.
+
+`systems` · `C++20` `OpenSSL` `gpgme` `PostgreSQL` · [![ci](https://github.com/bok1c4/Password-Manager/actions/workflows/ci.yml/badge.svg)](https://github.com/bok1c4/Password-Manager/actions/workflows/ci.yml) · [bok1c4.com](https://bok1c4.com/#work)
 
 ## What it is
 
